@@ -1,0 +1,74 @@
+datasource db {
+  provider = "sqlite"
+  url      = "file:dev.sqlite"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Session {
+  id                  String    @id
+  shop                String
+  state               String
+  isOnline            Boolean   @default(false)
+  scope               String?
+  expires             DateTime?
+  accessToken         String
+  userId              BigInt?
+  firstName           String?
+  lastName            String?
+  email               String?
+  accountOwner        Boolean   @default(false)
+  locale              String?
+  collaborator        Boolean?  @default(false)
+  emailVerified       Boolean?  @default(false)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
+}
+
+model Offer {
+  id                   String   @id @default(uuid())
+  name                 String   @default("Untitled Offer")
+  title                String?  @default("Untitled Offer")
+  productTitle         String?
+  productId            String?
+  variantId            String?  @default("")
+  productImage         String?
+  productPrice         String?  @default("0.00")
+  discountType         String   @default("PERCENTAGE")
+  discountValue        Int      @default(15)
+  triggerType          String   @default("ALL_ORDERS")
+  triggerProductId     String?
+  triggerProductTitle  String?
+  minCartValue         Float?
+  autoExcludePurchased Boolean  @default(false)
+  excludedProducts     String?  @default("[]")
+  headline             String?
+  description          String?
+  acceptButton         String?  @default("Add to my order")
+  declineButton        String?  @default("No, thanks")
+  status               String   @default("ACTIVE")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+
+
+
+
+model Setting {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+model UpsellOrder {
+  id          String   @id @default(uuid())
+  orderNumber String   @default("#1001")
+  product     String
+  value       Float    @default(0.0)
+  status      String   @default("ACCEPTED")
+  createdAt   DateTime @default(now())
+}

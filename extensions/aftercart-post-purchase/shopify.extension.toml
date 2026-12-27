@@ -1,0 +1,11 @@
+name = "aftercart-post-purchase"
+type = "checkout_post_purchase"
+uid = "8647354b-7a3a-1b72-bafe-3840b0cbff7ba5cb0cae"
+
+# [[metafields]]
+# namespace = "my-namespace"
+# key = "my-key"
+
+# [[metafields]]
+# namespace = "my-namespace"
+# key = "my-key-2"
