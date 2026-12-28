@@ -17,39 +17,45 @@ export default function App() {
   const { showForm } = useLoaderData();
 
   return (
-    <div className={styles.index}>
+    <main className={styles.index}>
       <div className={styles.content}>
-        <h1 className={styles.heading}>A short heading about [your app]</h1>
-        <p className={styles.text}>
-          A tagline about [your app] that describes your value proposition.
-        </p>
+        <header className={styles.header}>
+          <p className={styles.brand}>AfterCart</p>
+          <h1 className={styles.heading}>
+            Post-purchase upsells for Shopify checkout.
+          </h1>
+          <p className={styles.text}>
+            Increase average order value with one-click offers shown right after
+            payment, with zero extra shipping steps.
+          </p>
+        </header>
+
         {showForm && (
           <Form className={styles.form} method="post" action="/auth/login">
             <label className={styles.label}>
               <span>Shop domain</span>
-              <input className={styles.input} type="text" name="shop" />
-              <span>e.g: my-shop-domain.myshopify.com</span>
+              <input
+                className={styles.input}
+                type="text"
+                name="shop"
+                placeholder="your-store.myshopify.com"
+                required
+              />
             </label>
             <button className={styles.button} type="submit">
-              Log in
+              Install or log in
             </button>
           </Form>
         )}
-        <ul className={styles.list}>
-          <li>
-            <strong>Product feature</strong>. Some detail about your feature and
-            its benefit to your customer.
-          </li>
-          <li>
-            <strong>Product feature</strong>. Some detail about your feature and
-            its benefit to your customer.
-          </li>
-          <li>
-            <strong>Product feature</strong>. Some detail about your feature and
-            its benefit to your customer.
-          </li>
-        </ul>
+
+        <footer className={styles.footer}>
+          <a href="/privacy">Privacy Policy</a>
+          <span aria-hidden="true">·</span>
+          <a href="mailto:aftercart.support@proton.me">
+            aftercart.support@proton.me
+          </a>
+        </footer>
       </div>
-    </div>
+    </main>
   );
 }

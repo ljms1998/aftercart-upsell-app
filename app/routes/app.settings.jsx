@@ -1,6 +1,11 @@
 import { useState, useEffect } from "react";
 import { json } from "@remix-run/node";
-import { useLoaderData, useSubmit, useActionData, useNavigation } from "@remix-run/react";
+import {
+  useLoaderData,
+  useSubmit,
+  useActionData,
+  useNavigation,
+} from "@remix-run/react";
 import {
   Page,
   Layout,
@@ -19,19 +24,19 @@ import prisma from "../db.server";
 
 export const loader = async ({ request }) => {
   const { session } = await authenticate.admin(request);
-  const shop = session?.shop || "";
+  const shop = session.shop;
 
   let skipOutOfStock = true;
 
   try {
-    const stockSetting = await prisma.setting.findFirst({
-      where: { key: "skip_out_of_stock" },
+    const stockSetting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "skip_out_of_stock" } },
     });
     if (stockSetting) {
       skipOutOfStock = stockSetting.value === "true";
     }
   } catch (e) {
-    console.error("Error cargando settings:", e);
+    console.error("Error loading settings:", e);
   }
 
   return json({
@@ -41,22 +46,26 @@ export const loader = async ({ request }) => {
 };
 
 export const action = async ({ request }) => {
-  await authenticate.admin(request);
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
   const formData = await request.formData();
 
   const skipOutOfStock = formData.get("skipOutOfStock") === "true";
 
   try {
     await prisma.setting.upsert({
-      where: { key: "skip_out_of_stock" },
+      where: { shop_key: { shop, key: "skip_out_of_stock" } },
       update: { value: String(skipOutOfStock) },
-      create: { key: "skip_out_of_stock", value: String(skipOutOfStock) },
+      create: { shop, key: "skip_out_of_stock", value: String(skipOutOfStock) },
     });
 
     return json({ ok: true, success: true });
   } catch (e) {
-    console.error("Error guardando settings:", e);
-    return json({ ok: false, error: "Failed to save settings" }, { status: 500 });
+    console.error("Error saving settings:", e);
+    return json(
+      { ok: false, error: "Failed to save settings" },
+      { status: 500 }
+    );
   }
 };
 
@@ -117,7 +126,6 @@ export default function SettingsPage() {
           </Layout.Section>
         )}
 
-        {/* Sección 1: Integración con Shopify Checkout */}
         <Layout.AnnotatedSection
           title="Checkout Integration"
           description="Turn AfterCart on or off for your entire store inside Shopify Checkout settings."
@@ -138,8 +146,12 @@ export default function SettingsPage() {
               <Divider />
               <BlockStack gap="200">
                 <Text as="p" variant="bodySm" tone="subdued">
-                  1. Click below to open Shopify Checkout settings in a new tab.<br />
-                  2. Scroll down to <strong>Post-purchase page</strong> and select <strong>AfterCart</strong> (or disable it to turn off all offers).<br />
+                  1. Click below to open Shopify Checkout settings in a new tab.
+                  <br />
+                  2. Scroll down to <strong>Post-purchase page</strong> and
+                  select <strong>AfterCart</strong> (or disable it to turn off
+                  all offers).
+                  <br />
                   3. Click <strong>Save</strong> in Shopify.
                 </Text>
                 <InlineStack align="start">
@@ -156,7 +168,6 @@ export default function SettingsPage() {
           </Card>
         </Layout.AnnotatedSection>
 
-        {/* Sección 2: Inventario */}
         <Layout.AnnotatedSection
           title="Inventory & Eligibility"
           description="Prevent customers from seeing offers for products that cannot be fulfilled."
@@ -171,7 +182,6 @@ export default function SettingsPage() {
           </Card>
         </Layout.AnnotatedSection>
 
-        {/* Sección 3: Cómo funciona la prioridad */}
         <Layout.AnnotatedSection
           title="Offer Priority"
           description="How AfterCart decides which offer to display when more than one active offer matches an order."
@@ -182,7 +192,8 @@ export default function SettingsPage() {
                 Specific product → Minimum cart value → All orders
               </Text>
               <Text as="p" variant="bodySm" tone="subdued">
-                Only one offer is shown per order. To pause or activate individual offers, use the buttons on the Offers dashboard.
+                Only one offer is shown per order. To pause or activate
+                individual offers, use the buttons on the Offers dashboard.
               </Text>
             </BlockStack>
           </Card>

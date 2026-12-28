@@ -24,9 +24,8 @@ import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 
 export const loader = async ({ request }) => {
-  try {
-    await authenticate.admin(request);
-  } catch (e) {}
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   let activeOffersCount = 0;
   let currentPlan = "free";
@@ -35,11 +34,11 @@ export const loader = async ({ request }) => {
 
   try {
     activeOffersCount = await prisma.offer.count({
-      where: { status: "ACTIVE" },
+      where: { shop, status: { in: ["ACTIVE", "active"] } },
     });
 
-    const setting = await prisma.setting.findFirst({
-      where: { key: "plan" },
+    const setting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "plan" } },
     });
     if (setting?.value) {
       currentPlan = setting.value;
@@ -47,7 +46,8 @@ export const loader = async ({ request }) => {
 
     activeUniversalOffer = await prisma.offer.findFirst({
       where: {
-        status: "ACTIVE",
+        shop,
+        status: { in: ["ACTIVE", "active"] },
         triggerType: "ALL_ORDERS",
       },
       select: {
@@ -58,7 +58,7 @@ export const loader = async ({ request }) => {
     });
 
     allActiveOffers = await prisma.offer.findMany({
-      where: { status: "ACTIVE" },
+      where: { shop, status: { in: ["ACTIVE", "active"] } },
       select: {
         id: true,
         name: true,
@@ -76,9 +76,8 @@ export const loader = async ({ request }) => {
 };
 
 export const action = async ({ request }) => {
-  try {
-    await authenticate.admin(request);
-  } catch (e) {}
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   const formData = await request.formData();
 
@@ -107,18 +106,15 @@ export const action = async ({ request }) => {
 
   const finalName = rawTitle.trim() || productTitle;
 
-  let currentPlan = "free";
   try {
-    const setting = await prisma.setting.findFirst({
-      where: { key: "plan" },
+    const setting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "plan" } },
     });
-    if (setting?.value) {
-      currentPlan = setting.value;
-    }
+    const currentPlan = setting?.value || "free";
 
     if (currentPlan === "free") {
       const activeCount = await prisma.offer.count({
-        where: { status: "ACTIVE" },
+        where: { shop, status: { in: ["ACTIVE", "active"] } },
       });
       if (activeCount >= 1) {
         return json(
@@ -131,11 +127,12 @@ export const action = async ({ request }) => {
       }
     }
 
-        const cleanId = (val) => String(val || "").replace(/\D/g, "");
+    const cleanId = (val) => String(val || "").replace(/\D/g, "");
 
     if (triggerType === "ALL_ORDERS") {
       await prisma.offer.updateMany({
         where: {
+          shop,
           status: { in: ["ACTIVE", "active"] },
           triggerType: "ALL_ORDERS",
         },
@@ -145,6 +142,7 @@ export const action = async ({ request }) => {
       const targetNumericId = cleanId(triggerProductId);
       const sameTypeActive = await prisma.offer.findMany({
         where: {
+          shop,
           status: { in: ["ACTIVE", "active"] },
           triggerType: "SPECIFIC_PRODUCT",
         },
@@ -157,13 +155,14 @@ export const action = async ({ request }) => {
 
       if (idsToPause.length > 0) {
         await prisma.offer.updateMany({
-          where: { id: { in: idsToPause } },
+          where: { shop, id: { in: idsToPause } },
           data: { status: "PAUSED" },
         });
       }
     } else if (triggerType === "MIN_ORDER_VALUE" && minCartValue !== null && !Number.isNaN(minCartValue)) {
       await prisma.offer.updateMany({
         where: {
+          shop,
           status: { in: ["ACTIVE", "active"] },
           triggerType: "MIN_ORDER_VALUE",
           minCartValue,
@@ -172,9 +171,9 @@ export const action = async ({ request }) => {
       });
     }
 
-
     await prisma.offer.create({
       data: {
+        shop,
         name: finalName,
         title: finalName,
         productId,
@@ -208,7 +207,7 @@ export const action = async ({ request }) => {
 };
 
 export default function CreateOffer() {
-  const { activeOffersCount, currentPlan, activeUniversalOffer, allActiveOffers } =
+  const { currentPlan, activeUniversalOffer, allActiveOffers } =
     useLoaderData();
   const actionData = useActionData();
   const submit = useSubmit();
@@ -251,21 +250,7 @@ export default function CreateOffer() {
 
   const [discardModalOpen, setDiscardModalOpen] = useState(false);
 
-  const isDirty = Boolean(
-    selectedProduct !== null ||
-      internalName.trim() !== "" ||
-      hasDiscount !== false ||
-      discountValue !== "10" ||
-      discountType !== "PERCENTAGE" ||
-      triggerType !== "ALL_ORDERS" ||
-      triggerProduct !== null ||
-      minCartValue !== "50" ||
-      autoExcludePurchased !== false ||
-      enableExclusions !== false ||
-      excludedProducts.length > 0
-  );
-
-     const conflictingProductOffer =
+  const conflictingProductOffer =
     triggerType === "SPECIFIC_PRODUCT" && triggerProduct
       ? allActiveOffers.find((o) => {
           if (o.triggerType !== "SPECIFIC_PRODUCT") return false;
@@ -274,7 +259,6 @@ export default function CreateOffer() {
           return Boolean(a) && a === b;
         })
       : null;
-
 
   const parsedMinVal = parseFloat(minCartValue);
   const conflictingMinValOffer =
@@ -302,7 +286,7 @@ export default function CreateOffer() {
             ? parseFloat(rawPrice).toFixed(2)
             : "0.00";
 
-                setSelectedProduct({
+        setSelectedProduct({
           id: prod.id,
           variantId: prod.variants?.[0]?.id || "",
           title: prod.title,
@@ -310,7 +294,7 @@ export default function CreateOffer() {
           price: parsedPrice,
         });
         const totalInv = prod.totalInventory ?? prod.variants?.[0]?.inventoryQuantity ?? 1;
-setIsProductOutOfStock(totalInv <= 0);
+        setIsProductOutOfStock(totalInv <= 0);
 
         if (!internalName) {
           setInternalName(`Offer - ${prod.title}`);
@@ -321,12 +305,11 @@ setIsProductOutOfStock(totalInv <= 0);
     }
   };
 
-    const handleRemoveProduct = () => {
+  const handleRemoveProduct = () => {
     setSelectedProduct(null);
     setInternalName("");
     setIsProductOutOfStock(false);
   };
-
 
   const handleSelectExcludedProducts = async () => {
     try {
@@ -382,17 +365,14 @@ setIsProductOutOfStock(totalInv <= 0);
     setTriggerProduct(null);
   };
 
-    const handleDiscardClick = () => {
-    // Solo pide confirmación si ya seleccionaste un producto o escribiste un título
+  const handleDiscardClick = () => {
     const hasStarted = selectedProduct !== null || internalName.trim() !== "";
-
     if (hasStarted) {
       setDiscardModalOpen(true);
     } else {
       navigate("/app");
     }
   };
-
 
   const handleConfirmDiscard = () => {
     setDiscardModalOpen(false);
@@ -465,7 +445,6 @@ setIsProductOutOfStock(totalInv <= 0);
               </Banner>
             )}
 
-            {/* CARD 1: OFFER PRODUCT */}
             <Card>
               <BlockStack gap="400">
                 <Text as="h2" variant="headingMd">
@@ -531,7 +510,6 @@ setIsProductOutOfStock(totalInv <= 0);
               </BlockStack>
             </Card>
 
-            {/* CARD 2: DISCOUNT */}
             <Card>
               <BlockStack gap="400">
                 <Text as="h2" variant="headingMd">
@@ -599,7 +577,6 @@ setIsProductOutOfStock(totalInv <= 0);
               </BlockStack>
             </Card>
 
-            {/* CARD 3: DISPLAY RULES & TRIGGERS */}
             <Card>
               <BlockStack gap="400">
                 <InlineStack align="space-between" blockAlign="center">
@@ -610,7 +587,6 @@ setIsProductOutOfStock(totalInv <= 0);
                 </InlineStack>
 
                 <BlockStack gap="400">
-                  {/* OPCIÓN 1: All orders */}
                   <BlockStack gap="200">
                     <RadioButton
                       label="All orders"
@@ -685,7 +661,6 @@ setIsProductOutOfStock(totalInv <= 0);
                     )}
                   </BlockStack>
 
-                  {/* OPCIÓN 2: Specific product */}
                   <BlockStack gap="200">
                     <RadioButton
                       label="Specific product trigger"
@@ -756,7 +731,6 @@ setIsProductOutOfStock(totalInv <= 0);
                     )}
                   </BlockStack>
 
-                  {/* OPCIÓN 3: Minimum cart value */}
                   <BlockStack gap="200">
                     <RadioButton
                       label="Minimum cart value"
@@ -771,7 +745,7 @@ setIsProductOutOfStock(totalInv <= 0);
                     {triggerType === "MIN_ORDER_VALUE" && !isFreePlan && (
                       <Box paddingInlineStart="600">
                         <BlockStack gap="300">
-                            <Banner tone="info">
+                          <Banner tone="info">
                             <p>
                               Priority: Specific product → Minimum cart value → All orders. If multiple minimum cart offers match, the highest threshold is shown.
                             </p>
@@ -808,7 +782,6 @@ setIsProductOutOfStock(totalInv <= 0);
         </Layout.Section>
       </Layout>
 
-      {/* MODAL DE CONFIRMACIÓN AL DESCARTAR */}
       <Modal
         open={discardModalOpen}
         onClose={() => setDiscardModalOpen(false)}

@@ -29,6 +29,7 @@ model Session {
 
 model Offer {
   id                   String   @id @default(uuid())
+  shop                 String
   name                 String   @default("Untitled Offer")
   title                String?  @default("Untitled Offer")
   productTitle         String?
@@ -51,24 +52,44 @@ model Offer {
   status               String   @default("ACTIVE")
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
+
+  @@index([shop])
 }
-
-
-
-
 
 model Setting {
   id        String   @id @default(uuid())
-  key       String   @unique
+  shop      String
+  key       String
   value     String
   updatedAt DateTime @updatedAt
+
+  @@unique([shop, key])
+  @@index([shop])
+}
+
+model OfferImpression {
+  id           String   @id @default(uuid())
+  shop         String
+  offerId      String?
+  productTitle String?
+  referenceId  String
+  createdAt    DateTime @default(now())
+
+  @@unique([shop, referenceId])
+  @@index([shop])
 }
 
 model UpsellOrder {
   id          String   @id @default(uuid())
+  shop        String
+  offerId     String?
+  referenceId String?
   orderNumber String   @default("#1001")
   product     String
   value       Float    @default(0.0)
   status      String   @default("ACCEPTED")
   createdAt   DateTime @default(now())
+
+  @@index([shop])
+  @@index([shop, referenceId])
 }

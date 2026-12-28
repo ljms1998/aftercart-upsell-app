@@ -19,9 +19,8 @@ import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 
 export const loader = async ({ request }) => {
-  try {
-    await authenticate.admin(request);
-  } catch (e) {}
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   let currentPlan = "free";
   let orders = [];
@@ -29,60 +28,37 @@ export const loader = async ({ request }) => {
   let totalImpressions = 0;
 
   try {
-    const setting = await prisma.setting.findFirst({
-      where: { key: "plan" },
+    const setting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "plan" } },
     });
     if (setting?.value) {
       currentPlan = setting.value;
     }
 
-    const orderSetting = await prisma.setting.findFirst({
-      where: { key: "analytics_orders" },
+    const dbOrders = await prisma.upsellOrder.findMany({
+      where: { shop, status: { in: ["ACCEPTED", "DECLINED"] } },
+      orderBy: { createdAt: "desc" },
     });
-    if (orderSetting?.value) {
-      try {
-        const parsedOrders = JSON.parse(orderSetting.value);
-        orders = parsedOrders.filter(
-          (o) => o.status === "ACCEPTED" || o.status === "DECLINED"
-        );
-      } catch (e) {}
-    }
+    orders = dbOrders.map((o) => ({
+      id: o.id,
+      orderNumber: o.orderNumber,
+      product: o.product,
+      productTitle: o.product,
+      value: o.value,
+      status: o.status,
+      createdAt: o.createdAt.toISOString(),
+    }));
 
-    const impSetting = await prisma.setting.findFirst({
-      where: { key: "analytics_impressions" },
+    const impressions = await prisma.offerImpression.findMany({
+      where: { shop },
+      select: { productTitle: true },
     });
-    let impressions = [];
-    if (impSetting?.value) {
-      try {
-        impressions = JSON.parse(impSetting.value);
-      } catch (e) {}
-    }
     totalImpressions = impressions.length;
 
     const prodMap = {};
-    const hasProductImpressions = impressions.some(
-      (imp) => imp && (imp.product || imp.productTitle)
-    );
-
-    if (hasProductImpressions) {
-      for (const imp of impressions) {
-        const name = imp?.product || imp?.productTitle;
-        if (!name) continue;
-        if (!prodMap[name]) {
-          prodMap[name] = {
-            id: name,
-            title: name,
-            impressions: 0,
-            accepted: 0,
-            revenue: 0,
-          };
-        }
-        prodMap[name].impressions += 1;
-      }
-    }
-
-    for (const ord of orders) {
-      const name = ord.product || ord.productTitle || "Upsell Product";
+    for (const imp of impressions) {
+      const name = imp.productTitle;
+      if (!name) continue;
       if (!prodMap[name]) {
         prodMap[name] = {
           id: name,
@@ -92,8 +68,19 @@ export const loader = async ({ request }) => {
           revenue: 0,
         };
       }
-      if (!hasProductImpressions) {
-        prodMap[name].impressions += 1;
+      prodMap[name].impressions += 1;
+    }
+
+    for (const ord of orders) {
+      const name = ord.product || "Upsell Product";
+      if (!prodMap[name]) {
+        prodMap[name] = {
+          id: name,
+          title: name,
+          impressions: 0,
+          accepted: 0,
+          revenue: 0,
+        };
       }
       if (ord.status === "ACCEPTED") {
         prodMap[name].accepted += 1;
@@ -123,7 +110,6 @@ export default function AnalyticsPage() {
   } = useLoaderData() || {};
   const navigate = useNavigate();
 
-  // Detección robusta de Scale Pro (reconoce "scale", "scale pro", "Scale Pro")
   const isScale = (currentPlan || "").toLowerCase().includes("scale");
 
   const [selectedTab, setSelectedTab] = useState(0);
@@ -131,18 +117,15 @@ export default function AnalyticsPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const itemsPerPage = 10;
 
-  // Conteo de órdenes por estado (v1: Accepted y Declined)
   const acceptedOrders = orders.filter((o) => o.status === "ACCEPTED");
   const declinedOrders = orders.filter((o) => o.status === "DECLINED");
 
-  // Pestañas con conteo idénticas a Overview
   const tabs = [
     { id: "all", content: `All (${orders.length})` },
     { id: "accepted", content: `Accepted (${acceptedOrders.length})` },
     { id: "declined", content: `Declined (${declinedOrders.length})` },
   ];
 
-  // Cálculo de KPIs 100% reales y sincronizados con Overview
   const totalRevenue = acceptedOrders.reduce(
     (acc, o) => acc + (Number(o.value) || 0),
     0
@@ -180,7 +163,6 @@ export default function AnalyticsPage() {
     },
   ];
 
-  // Filtro por pestañas y buscador
   const filteredOrders = orders.filter((order) => {
     if (selectedTab === 1 && order.status !== "ACCEPTED") return false;
     if (selectedTab === 2 && order.status !== "DECLINED") return false;
@@ -196,7 +178,6 @@ export default function AnalyticsPage() {
     return true;
   });
 
-  // Paginación real (de a 10 órdenes por página)
   const totalPages = Math.ceil(filteredOrders.length / itemsPerPage) || 1;
   const paginatedOrders = filteredOrders.slice(
     (currentPage - 1) * itemsPerPage,
@@ -216,7 +197,6 @@ export default function AnalyticsPage() {
       subtitle="Track real-time conversion rates, revenue boost, and accepted upsell orders."
     >
       <BlockStack gap="400">
-        {/* 1. Tarjetas de KPIs idénticas a Overview */}
         <InlineGrid columns={{ xs: 1, sm: 2, md: 4 }} gap="300">
           {kpis.map((kpi, idx) => (
             <Card key={idx}>
@@ -232,7 +212,6 @@ export default function AnalyticsPage() {
           ))}
         </InlineGrid>
 
-        {/* 2. Tabla de Conversiones Recientes o Estado Vacío */}
         {!orders.length ? (
           <Card padding="0">
             <Box padding="600">
@@ -249,7 +228,6 @@ export default function AnalyticsPage() {
           </Card>
         ) : (
           <Card padding="0">
-            {/* Pestañas + Buscador nivelados con borde estándar Polaris */}
             <div
               style={{
                 display: "flex",
@@ -394,7 +372,7 @@ export default function AnalyticsPage() {
                           </Text>
                         </td>
                         <td style={{ padding: "12px 16px" }}>
-                                                   <Text variant="bodySm" tone="subdued">
+                          <Text variant="bodySm" tone="subdued">
                             {order.createdAt
                               ? new Date(order.createdAt).toLocaleString(
                                   "en-US",
@@ -405,7 +383,7 @@ export default function AnalyticsPage() {
                                     minute: "2-digit",
                                   }
                                 )
-                              : order.date || ""}
+                              : ""}
                           </Text>
                         </td>
                         <td style={{ padding: "12px 16px" }}>
@@ -428,7 +406,6 @@ export default function AnalyticsPage() {
               </div>
             )}
 
-            {/* Pie de tabla con paginación real */}
             <Box padding="300" borderBlockStartWidth="025" borderColor="border">
               <InlineStack align="space-between" blockAlign="center">
                 <Text variant="bodySm" tone="subdued">
@@ -448,7 +425,6 @@ export default function AnalyticsPage() {
           </Card>
         )}
 
-        {/* 3. Product Performance Breakdown: Solo visible en Scale Pro */}
         {isScale ? (
           <Card padding="0">
             <Box padding="400" borderBlockEndWidth="025" borderColor="border">
@@ -593,7 +569,6 @@ export default function AnalyticsPage() {
             )}
           </Card>
         ) : (
-          /* Bloqueo sobrio en Free y Growth */
           <Card>
             <BlockStack gap="400">
               <InlineStack align="space-between" blockAlign="center">

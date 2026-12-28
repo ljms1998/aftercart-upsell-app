@@ -8,39 +8,59 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
+const normalizeShop = (value) =>
+  String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "");
+
 export async function action({ request }) {
   if (request.method === "OPTIONS") {
-    return new Response(null, { headers: CORS_HEADERS });
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
   try {
     const body = await request.json();
     const {
+      shop: rawShop,
       referenceId,
       variantId,
       offerId,
       offerTitle: incomingTitle,
       intent = "accept",
-    } = body;
+    } = body || {};
 
-    if (!referenceId) {
+    const shop = normalizeShop(rawShop);
+    if (!shop) {
       return json(
-        { error: "Falta referenceId en la petición" },
+        { error: "Missing shop domain in request." },
         { status: 400, headers: CORS_HEADERS }
       );
     }
 
-    // 1. Buscar la oferta EXACTA que vio el cliente (por offerId)
+    if (!referenceId) {
+      return json(
+        { error: "Missing referenceId in request." },
+        { status: 400, headers: CORS_HEADERS }
+      );
+    }
+
+    const refStr = String(referenceId).trim();
+    const isDecline = intent === "decline";
+
+    // 1. Find the exact offer strictly within this store
     let matchedOffer = null;
     if (offerId) {
-      matchedOffer = await prisma.offer.findUnique({
-        where: { id: offerId },
+      matchedOffer = await prisma.offer.findFirst({
+        where: { id: String(offerId), shop },
       });
     }
-    if (!matchedOffer) {
-      matchedOffer = await prisma.offer.findFirst({
-        where: { status: "ACTIVE" },
-      });
+    if (!matchedOffer && !isDecline) {
+      return json(
+        { error: "Matching offer not found for this store." },
+        { status: 404, headers: CORS_HEADERS }
+      );
     }
 
     const offerTitle =
@@ -49,82 +69,76 @@ export async function action({ request }) {
       incomingTitle ||
       "Upsell Offer";
 
-    const rawPrice = parseFloat(matchedOffer?.productPrice || 0);
+    const rawPrice = parseFloat(matchedOffer?.productPrice ?? "0");
+    const safePrice = Number.isNaN(rawPrice) ? 0 : rawPrice;
     const discountType = matchedOffer?.discountType || "PERCENTAGE";
-    const discountValue = Number(matchedOffer?.discountValue || 0);
+    const parsedDiscount = Number(matchedOffer?.discountValue ?? 0);
+    const discountValue = Number.isNaN(parsedDiscount) ? 0 : parsedDiscount;
 
     const offerValue =
       discountType === "PERCENTAGE"
-        ? Math.max(0, rawPrice * (1 - discountValue / 100))
-        : Math.max(0, rawPrice - discountValue);
+        ? Math.max(0, safePrice * (1 - discountValue / 100))
+        : Math.max(0, safePrice - discountValue);
 
-    const isDecline = intent === "decline";
+    const cleanOrderNum =
+      refStr.length > 8 ? `#${refStr.slice(-8).toUpperCase()}` : `#${refStr}`;
 
-    // 2. Guardar orden real en analytics_orders
+    // 2. Store real order event in UpsellOrder (deduplicated per shop + referenceId)
     try {
-      const orderSetting = await prisma.setting.findFirst({
-        where: { key: "analytics_orders" },
+      const existing = await prisma.upsellOrder.findFirst({
+        where: { shop, referenceId: refStr },
       });
-      let currentOrders = [];
-      if (orderSetting?.value) {
-        try {
-          currentOrders = JSON.parse(orderSetting.value);
-        } catch (e) {}
+
+      if (!existing) {
+        await prisma.upsellOrder.create({
+          data: {
+            shop,
+            offerId: matchedOffer?.id || (offerId ? String(offerId) : null),
+            referenceId: refStr,
+            orderNumber: cleanOrderNum,
+            product: offerTitle,
+            value: isDecline ? 0 : Number(offerValue.toFixed(2)),
+            status: isDecline ? "DECLINED" : "ACCEPTED",
+          },
+        });
       }
 
-      const cleanOrderNum =
-        referenceId.length > 8
-          ? `#${referenceId.slice(-8).toUpperCase()}`
-          : `#${referenceId}`;
-
-      const newOrder = {
-        id: crypto.randomUUID(),
-        offerId: matchedOffer?.id || offerId || null,
-        orderNumber: cleanOrderNum,
-        date: "Just now",
-        product: offerTitle,
-        productTitle: offerTitle,
-        value: isDecline ? 0 : Number(offerValue.toFixed(2)),
-        status: isDecline ? "DECLINED" : "ACCEPTED",
-        createdAt: new Date().toISOString(),
-      };
-
-      currentOrders.unshift(newOrder);
-
-      await prisma.setting.upsert({
-        where: { key: "analytics_orders" },
-        update: { value: JSON.stringify(currentOrders) },
-        create: {
-          key: "analytics_orders",
-          value: JSON.stringify(currentOrders),
-        },
-      });
-
       if (isDecline) {
-        return json({ ok: true, status: "DECLINED" }, { headers: CORS_HEADERS });
+        return json(
+          { ok: true, status: "DECLINED" },
+          { headers: CORS_HEADERS }
+        );
       }
     } catch (dbErr) {
-      console.error("Error guardando orden en db:", dbErr);
+      console.error("Error saving upsell order:", dbErr);
       if (isDecline) {
-        return json({ ok: true, status: "DECLINED" }, { headers: CORS_HEADERS });
+        return json(
+          { ok: true, status: "DECLINED" },
+          { headers: CORS_HEADERS }
+        );
       }
     }
 
-    // 3. Validar credenciales de entorno para firmar
+    // 3. Validate signing credentials from environment variables
     const apiKey = process.env.SHOPIFY_API_KEY;
     const secret = process.env.SHOPIFY_API_SECRET;
     if (!apiKey || !secret) {
       return json(
-        { error: "Faltan SHOPIFY_API_KEY o SHOPIFY_API_SECRET en el entorno." },
+        { error: "Server signing credentials are not configured." },
         { status: 500, headers: CORS_HEADERS }
       );
     }
 
-    // 4. Construir descuento REAL según la oferta
-    const cleanVariantId =
-      typeof variantId === "string" && variantId.includes("/")
-        ? Number(variantId.split("/").pop())
-        : Number(variantId);
+    // 4. Build changeset with the offer's real discount
+    const cleanVariantId = Number(
+      String(variantId || matchedOffer?.variantId || "").replace(/\D/g, "")
+    );
+    if (!cleanVariantId || Number.isNaN(cleanVariantId)) {
+      return json(
+        { error: "Missing valid variant ID." },
+        { status: 400, headers: CORS_HEADERS }
+      );
+    }
 
     const change = {
       type: "add_variant",
@@ -143,7 +157,7 @@ export async function action({ request }) {
           : {
               value: discountValue,
               value_type: "fixed_amount",
-              title: `AFTERCART $${discountValue} OFF`,
+              title: `AFTERCART ${discountValue} OFF`,
             };
     }
 
@@ -152,7 +166,7 @@ export async function action({ request }) {
       jti: crypto.randomUUID(),
       iat: Math.floor(Date.now() / 1000),
       exp: Math.floor(Date.now() / 1000) + 3600,
-      sub: referenceId,
+      sub: refStr,
       aud: "shopify",
       changes: [change],
     };
@@ -181,9 +195,9 @@ export async function action({ request }) {
 
     return json({ token }, { headers: CORS_HEADERS });
   } catch (err) {
-    console.error("Error al firmar changeset:", err);
+    console.error("Error signing changeset:", err);
     return json(
-      { error: "Error interno al firmar compra" },
+      { error: "Unable to sign post-purchase offer." },
       { status: 500, headers: CORS_HEADERS }
     );
   }
