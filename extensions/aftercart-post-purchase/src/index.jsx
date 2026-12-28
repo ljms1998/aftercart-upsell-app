@@ -14,9 +14,10 @@ import {
   View,
 } from "@shopify/post-purchase-ui-extensions-react";
 
-const APP_URL = "https://personal-boot-proved-procedure.trycloudflare.com";
+const APP_URL = "https://aftercart-upsell-app.onrender.com";
 
 const getPurchasePayload = (inputData) => ({
+  shop: inputData?.shop?.domain || "",
   referenceId:
     inputData?.initialPurchase?.referenceId || inputData?.token || null,
   lineItems: inputData?.initialPurchase?.lineItems || [],
@@ -52,6 +53,13 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState("");
   const [offer, setOffer] = useState(inputData?.storage?.initialData || null);
 
+  const currencyCode =
+    inputData?.initialPurchase?.totalPriceSet?.shopMoney?.currencyCode ||
+    inputData?.initialPurchase?.subtotalPriceSet?.shopMoney?.currencyCode ||
+    "USD";
+
+  const shop = inputData?.shop?.domain || "";
+
   useEffect(() => {
     if (offer) return;
 
@@ -66,7 +74,7 @@ export function App() {
           setOffer(data.offer);
         }
       })
-      .catch((err) => console.error("Error al obtener oferta:", err));
+      .catch((err) => console.error("Error loading offer:", err));
   }, [offer, inputData]);
 
   if (!offer) {
@@ -77,7 +85,7 @@ export function App() {
   const discountVal = Number(offer.discountValue || 0);
   const discountedPrice =
     offer.discountType === "PERCENTAGE"
-      ? originalPrice * (1 - discountVal / 100)
+      ? Math.max(0, originalPrice * (1 - discountVal / 100))
       : Math.max(0, originalPrice - discountVal);
 
   const handleAccept = async () => {
@@ -93,20 +101,17 @@ export function App() {
       const cleanVariantId = String(targetVariant || "").replace(/\D/g, "");
 
       if (!referenceId) {
-        throw new Error(
-          "No se detectó el identificador de la compra (referenceId)."
-        );
+        throw new Error("Order reference ID could not be detected.");
       }
       if (!cleanVariantId) {
-        throw new Error(
-          "No se detectó la variante del producto para agregar."
-        );
+        throw new Error("Product variant could not be detected.");
       }
 
       const response = await fetch(`${APP_URL}/api/sign-changeset`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          shop,
           referenceId,
           variantId: cleanVariantId,
           offerId: offer.id,
@@ -118,7 +123,7 @@ export function App() {
       const data = await response.json();
       if (!data?.token) {
         throw new Error(
-          data?.error || "El servidor no devolvió el token firmado."
+          data?.error || "The server did not return a signed offer token."
         );
       }
 
@@ -130,12 +135,12 @@ export function App() {
         const errorDetail =
           result?.errors?.map((e) => e.message).join(", ") ||
           result?.status ||
-          "Rechazado";
-        throw new Error(`Shopify no pudo agregar el producto: ${errorDetail}`);
+          "Declined by Shopify";
+        throw new Error(`Shopify could not add this item: ${errorDetail}`);
       }
     } catch (error) {
-      console.error("Error al procesar compra:", error);
-      setErrorMessage(error.message || "Error al procesar la compra.");
+      console.error("Error processing offer:", error);
+      setErrorMessage(error.message || "Unable to process this offer.");
     } finally {
       setLoading(false);
     }
@@ -149,7 +154,7 @@ export function App() {
       </CalloutBanner>
 
       {errorMessage ? (
-        <CalloutBanner title="Aviso de Shopify">{errorMessage}</CalloutBanner>
+        <CalloutBanner title="Unable to add offer">{errorMessage}</CalloutBanner>
       ) : null}
 
       <Layout
@@ -175,12 +180,16 @@ export function App() {
           <TextContainer>
             <Heading>{offer.productTitle}</Heading>
             <TextBlock>
-              Special price: ${discountedPrice.toFixed(2)} USD ({discountVal}
-              {offer.discountType === "PERCENTAGE" ? "% OFF" : " USD OFF"})
+              Special price: {discountedPrice.toFixed(2)} {currencyCode} (
+              {discountVal}
+              {offer.discountType === "PERCENTAGE"
+                ? "% OFF"
+                : ` ${currencyCode} OFF`}
+              )
             </TextBlock>
             <TextBlock>
-              Regular price: ${originalPrice.toFixed(2)} USD. Ships directly
-              with your order with zero extra shipping cost.
+              Regular price: {originalPrice.toFixed(2)} {currencyCode}. Ships
+              directly with your order with zero extra shipping cost.
             </TextBlock>
           </TextContainer>
 
@@ -200,6 +209,7 @@ export function App() {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
+                    shop,
                     intent: "decline",
                     referenceId,
                     offerId: offer.id,

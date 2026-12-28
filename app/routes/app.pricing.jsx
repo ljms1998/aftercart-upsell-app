@@ -28,9 +28,9 @@ import prisma from "../db.server";
 
 const isTestBilling = process.env.NODE_ENV !== "production";
 
-async function enforceFreeOfferLimit() {
+async function enforceFreeOfferLimit(shop) {
   const activeOffers = await prisma.offer.findMany({
-    where: { status: { in: ["ACTIVE", "active"] } },
+    where: { shop, status: { in: ["ACTIVE", "active"] } },
     select: { id: true, triggerType: true },
   });
 
@@ -45,7 +45,7 @@ async function enforceFreeOfferLimit() {
 
   if (idsToPause.length > 0) {
     await prisma.offer.updateMany({
-      where: { id: { in: idsToPause } },
+      where: { shop, id: { in: idsToPause } },
       data: { status: "PAUSED" },
     });
   }
@@ -61,7 +61,8 @@ function subscriptionNameToPlanKey(name = "") {
 }
 
 export const loader = async ({ request }) => {
-  const { billing } = await authenticate.admin(request);
+  const { billing, session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   let currentPlan = "free";
 
@@ -76,17 +77,19 @@ export const loader = async ({ request }) => {
     }
 
     await prisma.setting.upsert({
-      where: { key: "plan" },
+      where: { shop_key: { shop, key: "plan" } },
       update: { value: currentPlan },
-      create: { key: "plan", value: currentPlan },
+      create: { shop, key: "plan", value: currentPlan },
     });
 
     if (currentPlan === "free") {
-      await enforceFreeOfferLimit();
+      await enforceFreeOfferLimit(shop);
     }
   } catch (error) {
     console.error("Error syncing Shopify billing status:", error);
-    const setting = await prisma.setting.findFirst({ where: { key: "plan" } });
+    const setting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "plan" } },
+    });
     if (setting?.value) currentPlan = setting.value;
   }
 
@@ -95,6 +98,7 @@ export const loader = async ({ request }) => {
 
 export const action = async ({ request }) => {
   const { billing, session } = await authenticate.admin(request);
+  const shop = session.shop;
   const formData = await request.formData();
   const selectedPlan = formData.get("plan") || "free";
 
@@ -115,12 +119,12 @@ export const action = async ({ request }) => {
       }
 
       await prisma.setting.upsert({
-        where: { key: "plan" },
+        where: { shop_key: { shop, key: "plan" } },
         update: { value: "free" },
-        create: { key: "plan", value: "free" },
+        create: { shop, key: "plan", value: "free" },
       });
 
-      pausedCount = await enforceFreeOfferLimit();
+      pausedCount = await enforceFreeOfferLimit(shop);
       return json({ ok: true, plan: "free", pausedCount });
     } catch (error) {
       console.error("Error cancelling subscription:", error);
@@ -132,8 +136,10 @@ export const action = async ({ request }) => {
   }
 
   const targetPlanName = selectedPlan === "scale" ? SCALE_PLAN : GROWTH_PLAN;
-  const shopHandle = session.shop.replace(".myshopify.com", "");
-  const returnUrl = `https://admin.shopify.com/store/${shopHandle}/apps/${process.env.SHOPIFY_API_KEY}/app/pricing`;
+  const shopHandle = shop.replace(".myshopify.com", "");
+  const returnUrl = process.env.SHOPIFY_API_KEY
+    ? `https://admin.shopify.com/store/${shopHandle}/apps/${process.env.SHOPIFY_API_KEY}/app/pricing`
+    : `${process.env.SHOPIFY_APP_URL}/app/pricing`;
 
   try {
     await billing.require({
@@ -155,11 +161,10 @@ export const action = async ({ request }) => {
     return json({ ok: false, error: `Shopify Billing: ${detail}` }, { status: 400 });
   }
 
-
   await prisma.setting.upsert({
-    where: { key: "plan" },
+    where: { shop_key: { shop, key: "plan" } },
     update: { value: selectedPlan },
-    create: { key: "plan", value: selectedPlan },
+    create: { shop, key: "plan", value: selectedPlan },
   });
 
   return json({ ok: true, plan: selectedPlan, pausedCount: 0 });
@@ -342,7 +347,7 @@ export default function PricingPage() {
 
                       <BlockStack gap="150">
                         <Text variant="bodySm" fontWeight="semibold">
-                          What's included:
+                          What&apos;s included:
                         </Text>
                         {plan.features.map((feature, i) => (
                           <InlineStack
