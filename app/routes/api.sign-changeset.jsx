@@ -15,6 +15,9 @@ const normalizeShop = (value) =>
     .replace(/^https?:\/\//, "")
     .replace(/\/.*$/, "");
 
+export const loader = () =>
+  new Response(null, { status: 204, headers: CORS_HEADERS });
+
 export async function action({ request }) {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
