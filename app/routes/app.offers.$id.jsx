@@ -23,12 +23,11 @@ import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 
 export const loader = async ({ request, params }) => {
-  try {
-    await authenticate.admin(request);
-  } catch (e) {}
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
 
-  const offer = await prisma.offer.findUnique({
-    where: { id: params.id },
+  const offer = await prisma.offer.findFirst({
+    where: { id: params.id, shop },
   });
 
   if (!offer) {
@@ -41,8 +40,8 @@ export const loader = async ({ request, params }) => {
   let activeMinCartOffers = [];
 
   try {
-    const setting = await prisma.setting.findFirst({
-      where: { key: "plan" },
+    const setting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "plan" } },
     });
     if (setting?.value) {
       currentPlan = setting.value;
@@ -50,6 +49,7 @@ export const loader = async ({ request, params }) => {
 
     activeUniversalOffer = await prisma.offer.findFirst({
       where: {
+        shop,
         id: { not: params.id },
         status: { in: ["ACTIVE", "active"] },
         triggerType: "ALL_ORDERS",
@@ -63,6 +63,7 @@ export const loader = async ({ request, params }) => {
 
     activeProductOffers = await prisma.offer.findMany({
       where: {
+        shop,
         id: { not: params.id },
         status: { in: ["ACTIVE", "active"] },
         triggerType: "SPECIFIC_PRODUCT",
@@ -78,6 +79,7 @@ export const loader = async ({ request, params }) => {
 
     activeMinCartOffers = await prisma.offer.findMany({
       where: {
+        shop,
         id: { not: params.id },
         status: { in: ["ACTIVE", "active"] },
         triggerType: "MIN_ORDER_VALUE",
@@ -103,45 +105,52 @@ export const loader = async ({ request, params }) => {
 };
 
 export const action = async ({ request, params }) => {
-  try {
-    await authenticate.admin(request);
-  } catch (e) {}
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   const formData = await request.formData();
   const intent = formData.get("intent");
 
   if (intent === "delete") {
-    await prisma.offer.delete({
-      where: { id: params.id },
+    await prisma.offer.deleteMany({
+      where: { id: params.id, shop },
     });
     return redirect("/app");
   }
 
-  const title = formData.get("title") || "";
-  const status = formData.get("status") || "ACTIVE";
+  const existing = await prisma.offer.findFirst({
+    where: { id: params.id, shop },
+  });
+  if (!existing) {
+    throw new Response("Offer Not Found", { status: 404 });
+  }
+
+  const title = String(formData.get("title") || "");
+  const status = String(formData.get("status") || "ACTIVE").toUpperCase();
   const hasDiscount = formData.get("hasDiscount") === "true";
-  const discountType = formData.get("discountType") || "PERCENTAGE";
-  const discountValue = parseInt(formData.get("discountValue") || "0", 10);
-  const productId = formData.get("productId") || "";
-  const variantId = formData.get("variantId") || "";
-  const productTitle = formData.get("productTitle") || "";
+  const discountType = String(formData.get("discountType") || "PERCENTAGE");
+  const discountValue = parseInt(String(formData.get("discountValue") || "0"), 10) || 0;
+  const productId = String(formData.get("productId") || "");
+  const variantId = String(formData.get("variantId") || "");
+  const productTitle = String(formData.get("productTitle") || "");
   const productPrice = String(formData.get("productPrice") || "0.00");
-  const productImage = formData.get("productImage") || "";
-  const triggerType = formData.get("triggerType") || "ALL_ORDERS";
+  const productImage = String(formData.get("productImage") || "");
+  const triggerType = String(formData.get("triggerType") || "ALL_ORDERS");
   const triggerProductId = formData.get("triggerProductId") || null;
   const triggerProductTitle = formData.get("triggerProductTitle") || null;
   const minCartValue = formData.get("minCartValue")
-    ? parseFloat(formData.get("minCartValue"))
+    ? parseFloat(String(formData.get("minCartValue")))
     : null;
   const autoExcludePurchased = formData.get("autoExcludePurchased") === "true";
-  const excludedProducts = formData.get("excludedProducts") || "[]";
+  const excludedProducts = String(formData.get("excludedProducts") || "[]");
 
-    const cleanId = (val) => String(val || "").replace(/\D/g, "");
+  const cleanId = (val) => String(val || "").replace(/\D/g, "");
 
-  if (status === "ACTIVE" || status === "active") {
+  if (status === "ACTIVE") {
     if (triggerType === "ALL_ORDERS") {
       await prisma.offer.updateMany({
         where: {
+          shop,
           id: { not: params.id },
           triggerType: "ALL_ORDERS",
           status: { in: ["ACTIVE", "active"] },
@@ -152,6 +161,7 @@ export const action = async ({ request, params }) => {
       const targetNumericId = cleanId(triggerProductId);
       const sameTypeActive = await prisma.offer.findMany({
         where: {
+          shop,
           id: { not: params.id },
           triggerType: "SPECIFIC_PRODUCT",
           status: { in: ["ACTIVE", "active"] },
@@ -165,13 +175,14 @@ export const action = async ({ request, params }) => {
 
       if (idsToPause.length > 0) {
         await prisma.offer.updateMany({
-          where: { id: { in: idsToPause } },
+          where: { shop, id: { in: idsToPause } },
           data: { status: "PAUSED" },
         });
       }
     } else if (triggerType === "MIN_ORDER_VALUE" && minCartValue !== null && !Number.isNaN(minCartValue)) {
       await prisma.offer.updateMany({
         where: {
+          shop,
           id: { not: params.id },
           triggerType: "MIN_ORDER_VALUE",
           minCartValue,
@@ -182,13 +193,12 @@ export const action = async ({ request, params }) => {
     }
   }
 
-
-  await prisma.offer.update({
-    where: { id: params.id },
+  await prisma.offer.updateMany({
+    where: { id: params.id, shop },
     data: {
       name: title.trim() || productTitle,
       title: title.trim() || productTitle,
-      status: status.toUpperCase(),
+      status,
       productId,
       variantId,
       productTitle,
@@ -272,7 +282,6 @@ export default function EditOffer() {
   const [discardModalOpen, setDiscardModalOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
 
-  // Cálculo de precio en vivo
   const numDiscount = parseFloat(discountValue) || 0;
   const originalPrice = parseFloat(product?.price) || 0;
   let finalPrice = originalPrice;
@@ -288,7 +297,7 @@ export default function EditOffer() {
     }
   }
 
-    const conflictingProductOffer =
+  const conflictingProductOffer =
     triggerType === "SPECIFIC_PRODUCT" && triggerProduct
       ? activeProductOffers.find((o) => {
           const a = String(o.triggerProductId || "").replace(/\D/g, "");
@@ -297,14 +306,13 @@ export default function EditOffer() {
         })
       : null;
 
-
   const parsedMinVal = parseFloat(minCartValue);
   const conflictingMinValOffer =
     triggerType === "MIN_ORDER_VALUE" && !isNaN(parsedMinVal)
       ? activeMinCartOffers.find((o) => Number(o.minCartValue) === parsedMinVal)
       : null;
 
-   const handleSelectProduct = async () => {
+  const handleSelectProduct = async () => {
     try {
       if (window?.shopify?.resourcePicker) {
         const selection = await window.shopify.resourcePicker({
@@ -317,7 +325,6 @@ export default function EditOffer() {
           const prod = selection[0];
           const variant = prod.variants?.[0];
 
-          // Revisa si el producto o sus variantes tienen 0 disponibles en Shopify
           const inventoryCount =
             typeof prod.totalInventory === "number"
               ? prod.totalInventory
@@ -336,7 +343,6 @@ export default function EditOffer() {
             totalInventory: inventoryCount,
           });
 
-          // Si no tiene stock, se pasa automáticamente a pausada
           if (zeroStock) {
             setStatus("PAUSED");
           }
@@ -405,13 +411,11 @@ export default function EditOffer() {
     setExcludedProducts((prev) => prev.filter((p) => p.id !== id));
   };
 
-      const handleDiscardClick = () => {
-    // 1. Valores originales exactos tal como se cargaron
+  const handleDiscardClick = () => {
     const initialStatus = offer.status === "ACTIVE" || offer.status === "active" ? "ACTIVE" : "PAUSED";
     const initialHasDiscount = Boolean(offer.hasDiscount ?? (offer.discountValue && offer.discountValue > 0));
     const initialMinCart = offer.minCartValue ? String(offer.minCartValue) : "50";
 
-    // 2. Compara si realmente se modificó algo
     const hasChanges =
       title !== (offer.title || offer.name || "") ||
       status !== initialStatus ||
@@ -425,7 +429,6 @@ export default function EditOffer() {
       autoExcludePurchased !== Boolean(offer.autoExcludePurchased) ||
       excludedProducts.length !== initialExcluded.length;
 
-    // 3. Si hubo cambios pide confirmación; si no tocaste nada sale directo sin cartel
     if (hasChanges) {
       setDiscardModalOpen(true);
     } else {
@@ -433,22 +436,19 @@ export default function EditOffer() {
     }
   };
 
-
-
   const handleConfirmDiscard = () => {
     setDiscardModalOpen(false);
     navigate("/app");
   };
 
-      const handleSave = () => {
+  const handleSave = () => {
     const isOutOfStock = Boolean(
       product?.totalInventory !== undefined &&
-      product?.totalInventory !== null &&
-      product.totalInventory <= 0
+        product?.totalInventory !== null &&
+        product.totalInventory <= 0
     );
 
-    // Si no está agotado, se guarda activa directamente
-    const finalStatus = isOutOfStock ? "PAUSED" : "ACTIVE";
+    const finalStatus = isOutOfStock ? "PAUSED" : status;
 
     const formData = new FormData();
     formData.append("title", title || product.title);
@@ -483,8 +483,6 @@ export default function EditOffer() {
     }
   };
 
-
-
   const handleConfirmDelete = () => {
     const formData = new FormData();
     formData.append("intent", "delete");
@@ -512,7 +510,6 @@ export default function EditOffer() {
       <Layout>
         <Layout.Section>
           <BlockStack gap="500">
-            {/* CARD 0: STATUS */}
             <Card>
               <BlockStack gap="300">
                 <Text variant="headingMd" as="h2">
@@ -536,7 +533,6 @@ export default function EditOffer() {
               </BlockStack>
             </Card>
 
-            {/* CARD 1: OFFER PRODUCT */}
             <Card>
               <BlockStack gap="400">
                 <Text variant="headingMd" as="h2">
@@ -577,7 +573,6 @@ export default function EditOffer() {
               </BlockStack>
             </Card>
 
-            {/* CARD 2: DISCOUNT */}
             <Card>
               <BlockStack gap="400">
                 <Text variant="headingMd" as="h2">
@@ -616,7 +611,6 @@ export default function EditOffer() {
                   </InlineStack>
                 )}
 
-                {/* Previsualización del precio en vivo */}
                 {product?.id && (
                   <Box
                     background="bg-surface-secondary"
@@ -645,7 +639,6 @@ export default function EditOffer() {
               </BlockStack>
             </Card>
 
-            {/* CARD 3: DISPLAY RULES & TRIGGERS */}
             <Card>
               <BlockStack gap="400">
                 <InlineStack align="space-between" blockAlign="center">
@@ -656,7 +649,6 @@ export default function EditOffer() {
                 </InlineStack>
 
                 <BlockStack gap="400">
-                  {/* OPCIÓN 1: All orders */}
                   <BlockStack gap="200">
                     <RadioButton
                       label="All orders"
@@ -670,12 +662,12 @@ export default function EditOffer() {
                     {triggerType === "ALL_ORDERS" && (
                       <Box paddingInlineStart="600">
                         <BlockStack gap="300">
-                          {status === "ACTIVE" && activeUniversalOffer && (
+                          {activeUniversalOffer && (
                             <Banner tone="warning" title="Active universal offer exists">
                               <p>
                                 Only one universal offer can be active at a time. Another universal offer (
                                 <strong>{activeUniversalOffer.productTitle || activeUniversalOffer.name}</strong>
-                                ) is currently active. Saving this offer will automatically pause it.
+                                ) is currently active. Activating this offer will automatically pause it.
                               </p>
                             </Banner>
                           )}
@@ -731,7 +723,6 @@ export default function EditOffer() {
                     )}
                   </BlockStack>
 
-                  {/* OPCIÓN 2: Specific product */}
                   <BlockStack gap="200">
                     <RadioButton
                       label="Specific product trigger"
@@ -792,12 +783,12 @@ export default function EditOffer() {
                                 </InlineStack>
                               </InlineStack>
 
-                              {status === "ACTIVE" && conflictingProductOffer && (
+                              {conflictingProductOffer && (
                                 <Banner tone="warning" title="Trigger product already in use">
                                   <p>
                                     An active offer (
                                     <strong>{conflictingProductOffer.productTitle || conflictingProductOffer.name}</strong>
-                                    ) is already triggered by <strong>{triggerProduct.title}</strong>. Saving this offer will automatically pause it.
+                                    ) is already triggered by <strong>{triggerProduct.title}</strong>. Activating this offer will automatically pause it.
                                   </p>
                                 </Banner>
                               )}
@@ -808,7 +799,6 @@ export default function EditOffer() {
                     )}
                   </BlockStack>
 
-                  {/* OPCIÓN 3: Minimum cart value */}
                   <BlockStack gap="200">
                     <RadioButton
                       label="Minimum cart value"
@@ -823,7 +813,7 @@ export default function EditOffer() {
                     {triggerType === "MIN_ORDER_VALUE" && !isFreePlan && (
                       <Box paddingInlineStart="600">
                         <BlockStack gap="300">
-                            <Banner tone="info">
+                          <Banner tone="info">
                             <p>
                               Priority: Specific product → Minimum cart value → All orders. If multiple minimum cart offers match, the highest threshold is shown.
                             </p>
@@ -841,12 +831,12 @@ export default function EditOffer() {
                             />
                           </Box>
 
-                          {status === "ACTIVE" && conflictingMinValOffer && (
+                          {conflictingMinValOffer && (
                             <Banner tone="warning" title="Duplicate threshold">
                               <p>
                                 An active offer (
                                 <strong>{conflictingMinValOffer.productTitle || conflictingMinValOffer.name}</strong>
-                                ) already has a minimum threshold of ${conflictingMinValOffer.minCartValue}. Saving this offer will automatically pause it.
+                                ) already has a minimum threshold of ${conflictingMinValOffer.minCartValue}. Activating this offer will automatically pause it.
                               </p>
                             </Banner>
                           )}
@@ -858,7 +848,6 @@ export default function EditOffer() {
               </BlockStack>
             </Card>
 
-            {/* CARD 4: DANGER ZONE (DELETE) */}
             <Card>
               <BlockStack gap="300">
                 <Text variant="headingMd" as="h2">
@@ -881,7 +870,6 @@ export default function EditOffer() {
         </Layout.Section>
       </Layout>
 
-      {/* MODAL DE CONFIRMACIÓN AL DESCARTAR */}
       <Modal
         open={discardModalOpen}
         onClose={() => setDiscardModalOpen(false)}
@@ -905,7 +893,6 @@ export default function EditOffer() {
         </Modal.Section>
       </Modal>
 
-      {/* MODAL DE CONFIRMACIÓN PARA ELIMINAR */}
       <Modal
         open={deleteModalOpen}
         onClose={() => setDeleteModalOpen(false)}

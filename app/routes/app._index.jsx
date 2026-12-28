@@ -11,7 +11,6 @@ import {
   Badge,
   Button,
   Box,
-  ProgressBar,
   Tabs,
   TextField,
   Pagination,
@@ -24,46 +23,45 @@ import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 
 export const loader = async ({ request }) => {
-  let admin = null;
-  let shop = "";
-  try {
-    const authResult = await authenticate.admin(request);
-    admin = authResult?.admin || null;
-    shop = authResult?.session?.shop || "";
-  } catch (e) {}
+  const { admin, session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   let currentPlan = "free";
   let isAppEnabled = true;
   let checkoutBannerDismissed = false;
   let offers = [];
+  let totalImpressions = 0;
+  let totalOrdersCount = 0;
+  let conversionRate = "0.0%";
 
   try {
-    const planSetting = await prisma.setting.findFirst({
-      where: { key: "plan" },
+    const planSetting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "plan" } },
     });
     if (planSetting?.value) {
       currentPlan = planSetting.value;
     }
 
-    const appEnabledSetting = await prisma.setting.findFirst({
-      where: { key: "app_enabled" },
+    const appEnabledSetting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "app_enabled" } },
     });
     if (appEnabledSetting) {
       isAppEnabled = appEnabledSetting.value === "true";
     }
 
-    const bannerSetting = await prisma.setting.findFirst({
-      where: { key: "checkout_banner_dismissed" },
+    const bannerSetting = await prisma.setting.findUnique({
+      where: { shop_key: { shop, key: "checkout_banner_dismissed" } },
     });
     if (bannerSetting) {
       checkoutBannerDismissed = bannerSetting.value === "true";
     }
 
     offers = await prisma.offer.findMany({
+      where: { shop },
       orderBy: { createdAt: "desc" },
     });
 
-    // Verificación automática de inventario en tiempo real con Shopify
+    // Live inventory verification with Shopify (scoped strictly to this shop)
     if (admin && offers.length > 0) {
       try {
         const productIds = offers
@@ -118,14 +116,14 @@ export const loader = async ({ request }) => {
 
               if (matches) {
                 if (isZeroStock && offer.status !== "OUT_OF_STOCK") {
-                  await prisma.offer.update({
-                    where: { id: offer.id },
+                  await prisma.offer.updateMany({
+                    where: { id: offer.id, shop },
                     data: { status: "OUT_OF_STOCK" },
                   });
                   offer.status = "OUT_OF_STOCK";
                 } else if (!isZeroStock && offer.status === "OUT_OF_STOCK") {
-                  await prisma.offer.update({
-                    where: { id: offer.id },
+                  await prisma.offer.updateMany({
+                    where: { id: offer.id, shop },
                     data: { status: "PAUSED" },
                   });
                   offer.status = "PAUSED";
@@ -138,35 +136,18 @@ export const loader = async ({ request }) => {
         console.error("Error checking Shopify stock:", stockErr);
       }
     }
-  } catch (e) {
-    console.error("Error loading overview data:", e);
-  }
 
-  let totalImpressions = 0;
-  let totalOrdersCount = 0;
-  let conversionRate = "0.0%";
-
-    try {
-    const orderSetting = await prisma.setting.findFirst({
-      where: { key: "analytics_orders" },
+    totalImpressions = await prisma.offerImpression.count({ where: { shop } });
+    totalOrdersCount = await prisma.upsellOrder.count({
+      where: { shop, status: "ACCEPTED" },
     });
-    const impSetting = await prisma.setting.findFirst({
-      where: { key: "analytics_impressions" },
-    });
-
-    const parsedOrders = orderSetting?.value ? JSON.parse(orderSetting.value) : [];
-    const accepted = parsedOrders.filter((o) => o.status === "ACCEPTED");
-    totalOrdersCount = accepted.length;
-
-    const parsedImpressions = impSetting?.value ? JSON.parse(impSetting.value) : [];
-    totalImpressions = parsedImpressions.length;
 
     if (totalImpressions > 0) {
       conversionRate = ((totalOrdersCount / totalImpressions) * 100).toFixed(1) + "%";
     }
-  } catch (e) {}
-
-
+  } catch (e) {
+    console.error("Error loading overview data:", e);
+  }
 
   return json({
     shop,
@@ -181,19 +162,19 @@ export const loader = async ({ request }) => {
 };
 
 export const action = async ({ request }) => {
-  try {
-    await authenticate.admin(request);
-  } catch (e) {}
+  const { session } = await authenticate.admin(request);
+  const shop = session.shop;
 
   const formData = await request.formData();
   const intent = formData.get("intent");
 
-  // Pausar / Activar individual
-  if (intent === "toggle_status") {
-    const offerId = formData.get("offerId");
-    const currentStatus = formData.get("currentStatus");
+  const cleanId = (val) => String(val || "").replace(/\D/g, "");
 
-    // Si está Out of stock, no se puede activar directamente
+  // Pause / Activate single offer
+  if (intent === "toggle_status") {
+    const offerId = String(formData.get("offerId") || "");
+    const currentStatus = String(formData.get("currentStatus") || "");
+
     if (currentStatus === "OUT_OF_STOCK") {
       return json(
         { error: "Cannot activate this offer because the product has 0 available inventory." },
@@ -203,14 +184,23 @@ export const action = async ({ request }) => {
 
     const newStatus = currentStatus === "ACTIVE" ? "PAUSED" : "ACTIVE";
 
-    let currentPlan = "free";
     try {
-      const setting = await prisma.setting.findFirst({ where: { key: "plan" } });
-      if (setting?.value) currentPlan = setting.value;
+      const targetOffer = await prisma.offer.findFirst({
+        where: { id: offerId, shop },
+      });
+      if (!targetOffer) {
+        return json({ error: "Offer not found." }, { status: 404 });
+      }
 
-      // Restricción del plan Free (máximo 1 activa)
+      const planSetting = await prisma.setting.findUnique({
+        where: { shop_key: { shop, key: "plan" } },
+      });
+      const currentPlan = planSetting?.value || "free";
+
       if (currentPlan === "free" && newStatus === "ACTIVE") {
-        const activeCount = await prisma.offer.count({ where: { status: "ACTIVE" } });
+        const activeCount = await prisma.offer.count({
+          where: { shop, status: { in: ["ACTIVE", "active"] } },
+        });
         if (activeCount >= 1) {
           return json(
             { error: "Free plan limit reached (1 active offer max). Upgrade to Growth to activate more." },
@@ -219,72 +209,70 @@ export const action = async ({ request }) => {
         }
       }
 
-      // Restricción de Growth (máximo 5 activas en total)
-      if (currentPlan === "growth" && newStatus === "ACTIVE") {
-        const activeCount = await prisma.offer.count({ where: { status: "ACTIVE" } });
-        if (activeCount >= 5) {
-          return json(
-            { error: "Growth plan limit reached (5 active offers max). Upgrade to Scale Pro for unlimited offers." },
-            { status: 400 }
-          );
-        }
-      }
-
-      // Reemplazo inteligente solo contra su mismo tipo / disparador
       if (newStatus === "ACTIVE") {
-        const targetOffer = await prisma.offer.findUnique({ where: { id: offerId } });
-        if (targetOffer) {
-          if (targetOffer.triggerType === "ALL_ORDERS") {
+        if (targetOffer.triggerType === "ALL_ORDERS") {
+          await prisma.offer.updateMany({
+            where: {
+              shop,
+              id: { not: offerId },
+              status: { in: ["ACTIVE", "active"] },
+              triggerType: "ALL_ORDERS",
+            },
+            data: { status: "PAUSED" },
+          });
+        } else if (targetOffer.triggerType === "SPECIFIC_PRODUCT" && targetOffer.triggerProductId) {
+          const targetNumericId = cleanId(targetOffer.triggerProductId);
+          const sameTypeActive = await prisma.offer.findMany({
+            where: {
+              shop,
+              id: { not: offerId },
+              status: { in: ["ACTIVE", "active"] },
+              triggerType: "SPECIFIC_PRODUCT",
+            },
+            select: { id: true, triggerProductId: true },
+          });
+          const idsToPause = sameTypeActive
+            .filter((o) => targetNumericId && cleanId(o.triggerProductId) === targetNumericId)
+            .map((o) => o.id);
+          if (idsToPause.length > 0) {
             await prisma.offer.updateMany({
-              where: {
-                id: { not: offerId },
-                status: "ACTIVE",
-                triggerType: "ALL_ORDERS",
-              },
-              data: { status: "PAUSED" },
-            });
-          } else if (targetOffer.triggerType === "SPECIFIC_PRODUCT" && targetOffer.triggerProductId) {
-            await prisma.offer.updateMany({
-              where: {
-                id: { not: offerId },
-                status: "ACTIVE",
-                triggerType: "SPECIFIC_PRODUCT",
-                triggerProductId: targetOffer.triggerProductId,
-              },
-              data: { status: "PAUSED" },
-            });
-          } else if (targetOffer.triggerType === "MIN_ORDER_VALUE" && targetOffer.minCartValue !== null) {
-            await prisma.offer.updateMany({
-              where: {
-                id: { not: offerId },
-                status: "ACTIVE",
-                triggerType: "MIN_ORDER_VALUE",
-                minCartValue: targetOffer.minCartValue,
-              },
+              where: { shop, id: { in: idsToPause } },
               data: { status: "PAUSED" },
             });
           }
+        } else if (targetOffer.triggerType === "MIN_ORDER_VALUE" && targetOffer.minCartValue !== null) {
+          await prisma.offer.updateMany({
+            where: {
+              shop,
+              id: { not: offerId },
+              status: { in: ["ACTIVE", "active"] },
+              triggerType: "MIN_ORDER_VALUE",
+              minCartValue: targetOffer.minCartValue,
+            },
+            data: { status: "PAUSED" },
+          });
         }
       }
 
-      await prisma.offer.update({
-        where: { id: offerId },
+      await prisma.offer.updateMany({
+        where: { id: offerId, shop },
         data: { status: newStatus },
       });
     } catch (err) {
       console.error("Error updating offer status:", err);
+      return json({ error: "Could not update offer status." }, { status: 500 });
     }
 
     return json({ ok: true });
   }
 
-  // Ocultar aviso de Checkout Settings permanentemente
+  // Persist Checkout Settings banner dismissal per store
   if (intent === "dismiss_checkout_banner") {
     try {
       await prisma.setting.upsert({
-        where: { key: "checkout_banner_dismissed" },
+        where: { shop_key: { shop, key: "checkout_banner_dismissed" } },
         update: { value: "true" },
-        create: { key: "checkout_banner_dismissed", value: "true" },
+        create: { shop, key: "checkout_banner_dismissed", value: "true" },
       });
     } catch (err) {
       console.error("Error dismissing checkout banner:", err);
@@ -292,12 +280,12 @@ export const action = async ({ request }) => {
     return json({ ok: true });
   }
 
-  // Eliminar individual
+  // Delete single offer
   if (intent === "delete") {
-    const offerId = formData.get("offerId");
+    const offerId = String(formData.get("offerId") || "");
     try {
-      await prisma.offer.delete({
-        where: { id: offerId },
+      await prisma.offer.deleteMany({
+        where: { id: offerId, shop },
       });
     } catch (err) {
       console.error("Error deleting offer:", err);
@@ -305,12 +293,12 @@ export const action = async ({ request }) => {
     return json({ ok: true });
   }
 
-  // Acciones Masivas
+  // Bulk actions
   if (intent === "bulk_delete") {
     const ids = JSON.parse(formData.get("ids") || "[]");
     try {
       await prisma.offer.deleteMany({
-        where: { id: { in: ids } },
+        where: { shop, id: { in: ids } },
       });
     } catch (err) {
       console.error("Error in bulk delete:", err);
@@ -322,7 +310,7 @@ export const action = async ({ request }) => {
     const ids = JSON.parse(formData.get("ids") || "[]");
     try {
       await prisma.offer.updateMany({
-        where: { id: { in: ids } },
+        where: { shop, id: { in: ids } },
         data: { status: "PAUSED" },
       });
     } catch (err) {
@@ -333,11 +321,12 @@ export const action = async ({ request }) => {
 
   if (intent === "bulk_activate") {
     const ids = JSON.parse(formData.get("ids") || "[]");
-    let currentPlan = "free";
 
     try {
-      const setting = await prisma.setting.findFirst({ where: { key: "plan" } });
-      if (setting?.value) currentPlan = setting.value;
+      const setting = await prisma.setting.findUnique({
+        where: { shop_key: { shop, key: "plan" } },
+      });
+      const currentPlan = setting?.value || "free";
 
       if (currentPlan === "free" && ids.length > 1) {
         return json(
@@ -347,41 +336,61 @@ export const action = async ({ request }) => {
       }
 
       for (const id of ids) {
-        const off = await prisma.offer.findUnique({ where: { id } });
-        if (!off) continue;
-        if (off.status === "OUT_OF_STOCK") continue;
+        const off = await prisma.offer.findFirst({ where: { id, shop } });
+        if (!off || off.status === "OUT_OF_STOCK") continue;
 
-        if (currentPlan !== "free") {
-          if (off.triggerType === "ALL_ORDERS") {
+        if (currentPlan === "free") {
+          const activeCount = await prisma.offer.count({
+            where: { shop, status: { in: ["ACTIVE", "active"] } },
+          });
+          if (activeCount >= 1) break;
+        }
+
+        if (off.triggerType === "ALL_ORDERS") {
+          await prisma.offer.updateMany({
+            where: {
+              shop,
+              id: { not: off.id },
+              status: { in: ["ACTIVE", "active"] },
+              triggerType: "ALL_ORDERS",
+            },
+            data: { status: "PAUSED" },
+          });
+        } else if (off.triggerType === "SPECIFIC_PRODUCT" && off.triggerProductId) {
+          const targetNumericId = cleanId(off.triggerProductId);
+          const sameTypeActive = await prisma.offer.findMany({
+            where: {
+              shop,
+              id: { not: off.id },
+              status: { in: ["ACTIVE", "active"] },
+              triggerType: "SPECIFIC_PRODUCT",
+            },
+            select: { id: true, triggerProductId: true },
+          });
+          const idsToPause = sameTypeActive
+            .filter((o) => targetNumericId && cleanId(o.triggerProductId) === targetNumericId)
+            .map((o) => o.id);
+          if (idsToPause.length > 0) {
             await prisma.offer.updateMany({
-              where: { id: { not: off.id }, status: "ACTIVE", triggerType: "ALL_ORDERS" },
-              data: { status: "PAUSED" },
-            });
-          } else if (off.triggerType === "SPECIFIC_PRODUCT" && off.triggerProductId) {
-            await prisma.offer.updateMany({
-              where: {
-                id: { not: off.id },
-                status: "ACTIVE",
-                triggerType: "SPECIFIC_PRODUCT",
-                triggerProductId: off.triggerProductId,
-              },
-              data: { status: "PAUSED" },
-            });
-          } else if (off.triggerType === "MIN_ORDER_VALUE" && off.minCartValue !== null) {
-            await prisma.offer.updateMany({
-              where: {
-                id: { not: off.id },
-                status: "ACTIVE",
-                triggerType: "MIN_ORDER_VALUE",
-                minCartValue: off.minCartValue,
-              },
+              where: { shop, id: { in: idsToPause } },
               data: { status: "PAUSED" },
             });
           }
+        } else if (off.triggerType === "MIN_ORDER_VALUE" && off.minCartValue !== null) {
+          await prisma.offer.updateMany({
+            where: {
+              shop,
+              id: { not: off.id },
+              status: { in: ["ACTIVE", "active"] },
+              triggerType: "MIN_ORDER_VALUE",
+              minCartValue: off.minCartValue,
+            },
+            data: { status: "PAUSED" },
+          });
         }
 
-        await prisma.offer.update({
-          where: { id },
+        await prisma.offer.updateMany({
+          where: { id, shop },
           data: { status: "ACTIVE" },
         });
       }
@@ -398,7 +407,6 @@ export default function Overview() {
   const {
     shop = "",
     currentPlan,
-    isAppEnabled = true,
     checkoutBannerDismissed = false,
     offers,
     totalImpressions = 0,
@@ -422,32 +430,17 @@ export default function Overview() {
     submit(formData, { method: "post" });
   };
 
-  // Límites según el plan
-  const planLimits = {
-    free: { maxOffers: 1, name: "Free", color: "subdued" },
-    growth: { maxOffers: 5, name: "Growth", color: "info" },
-    scale: { maxOffers: 999, name: "Scale Pro", color: "success" },
-  };
-
-  const planInfo = planLimits[currentPlan] || planLimits.free;
+  const isFree = currentPlan === "free";
   const activeOffersCount = offers.filter((o) => o.status === "ACTIVE").length;
   const pausedOffersCount = offers.filter((o) => o.status === "PAUSED").length;
   const outOfStockOffers = offers.filter((o) => o.status === "OUT_OF_STOCK");
-  const isScale = currentPlan === "scale";
 
-  // Porcentaje de la barra de progreso
-  const progressPercent = isScale
-    ? Math.min(100, (activeOffersCount / 10) * 100)
-    : Math.min(100, (activeOffersCount / planInfo.maxOffers) * 100);
-
-  // Tabs Polaris
   const tabs = [
     { id: "all", content: `All (${offers.length})` },
     { id: "active", content: `Active (${activeOffersCount})` },
     { id: "paused", content: `Paused (${pausedOffersCount + outOfStockOffers.length})` },
   ];
 
-  // Filtrado de ofertas
   const filteredOffers = offers.filter((offer) => {
     if (selectedTab === 1 && offer.status !== "ACTIVE") return false;
     if (selectedTab === 2 && offer.status !== "PAUSED" && offer.status !== "OUT_OF_STOCK") return false;
@@ -526,7 +519,6 @@ export default function Overview() {
       ]}
     >
       <BlockStack gap="400">
-        {/* Banner informativo de activación en Checkout de Shopify */}
         {!bannerHidden && (
           <Banner
             title="Important: Verify AfterCart is selected in Shopify Checkout"
@@ -551,8 +543,7 @@ export default function Overview() {
           </Banner>
         )}
 
-        {/* Banner si se alcanzó el límite en el plan Free */}
-        {currentPlan === "free" && activeOffersCount >= 1 && (
+        {isFree && activeOffersCount >= 1 && (
           <Banner
             title="Plan limit reached"
             tone="warning"
@@ -567,14 +558,12 @@ export default function Overview() {
           </Banner>
         )}
 
-        {/* Banner de error si la acción fue prevenida */}
         {actionData?.error && (
           <Banner tone="critical" title="Action prevented">
             <p>{actionData.error}</p>
           </Banner>
         )}
 
-        {/* Tarjetas de Métricas / KPIs */}
         <InlineGrid columns={{ xs: 2, md: 4 }} gap="300">
           <Card>
             <BlockStack gap="100">
@@ -583,9 +572,9 @@ export default function Overview() {
               </Text>
               <Text variant="headingLg" as="p">
                 {activeOffersCount}
-                {!isScale ? (
+                {isFree ? (
                   <Text variant="bodySm" as="span" tone="subdued">
-                    {" "}/ {planInfo.maxOffers}
+                    {" "}/ 1
                   </Text>
                 ) : (
                   <Text variant="bodySm" as="span" tone="subdued">
@@ -627,7 +616,6 @@ export default function Overview() {
           </Card>
         </InlineGrid>
 
-        {/* Estado Vacío cuando no hay ofertas */}
         {!hasAnyOffers ? (
           <Card padding="0">
             <Box padding="600">
@@ -650,9 +638,7 @@ export default function Overview() {
             </Box>
           </Card>
         ) : (
-          /* Tabla completa */
           <Card padding="0">
-            {/* Barra de acciones masivas */}
             {selectedOfferIds.length > 0 ? (
               <Box padding="300" background="bg-surface-secondary" borderBlockEndWidth="025" borderColor="border">
                 <InlineStack align="space-between" blockAlign="center">
@@ -673,7 +659,6 @@ export default function Overview() {
                 </InlineStack>
               </Box>
             ) : (
-              /* Pestañas + buscador */
               <div
                 style={{
                   display: "flex",
@@ -745,7 +730,6 @@ export default function Overview() {
                       const isOutOfStock = offer.status === "OUT_OF_STOCK";
                       const isSelected = selectedOfferIds.includes(offer.id);
 
-                      // Formato del Trigger
                       let triggerLabel = "All Orders";
                       if (offer.triggerType === "SPECIFIC_PRODUCT") {
                         triggerLabel = offer.triggerProductTitle
@@ -757,7 +741,6 @@ export default function Overview() {
                           : "Min. Cart Value";
                       }
 
-                      // Subtítulo limpio
                       const showSubtitle =
                         offer.name &&
                         offer.name !== offer.productTitle &&
@@ -783,7 +766,6 @@ export default function Overview() {
                             />
                           </td>
 
-                          {/* Celda del Producto: Clickeable para editar */}
                           <td
                             style={{ padding: "12px 16px", cursor: "pointer" }}
                             onClick={() => navigate(`/app/offers/${offer.id}`)}
@@ -825,27 +807,24 @@ export default function Overview() {
                           </td>
 
                           <td style={{ padding: "12px 16px" }}>
-                            <Text variant="bodySm">
-                              {triggerLabel}
-                            </Text>
+                            <Text variant="bodySm">{triggerLabel}</Text>
                           </td>
 
                           <td style={{ padding: "12px 16px", textAlign: "right" }}>
                             <Text variant="bodySm" fontWeight="semibold">
-                              {offer.discountValue > 0 ? `${offer.discountValue}% OFF` : "No discount"}
+                              {offer.discountValue > 0
+                                ? offer.discountType === "FIXED_AMOUNT"
+                                  ? `$${offer.discountValue} OFF`
+                                  : `${offer.discountValue}% OFF`
+                                : "No discount"}
                             </Text>
                           </td>
 
-                          {/* Botones de acción */}
                           <td style={{ padding: "12px 16px", textAlign: "right" }}>
                             <InlineStack gap="200" align="end" wrap={false} blockAlign="center">
                               <div style={{ minWidth: "76px", display: "inline-flex", justifyContent: "flex-end" }}>
                                 {isOutOfStock ? (
-                                  <Button
-                                    size="slim"
-                                    variant="secondary"
-                                    disabled
-                                  >
+                                  <Button size="slim" variant="secondary" disabled>
                                     Activate
                                   </Button>
                                 ) : (
@@ -889,7 +868,6 @@ export default function Overview() {
               </div>
             )}
 
-            {/* Pie de tabla con paginación */}
             <Box padding="300" borderBlockStartWidth="025" borderColor="border">
               <InlineStack align="space-between" blockAlign="center">
                 <Text variant="bodySm" tone="subdued">
