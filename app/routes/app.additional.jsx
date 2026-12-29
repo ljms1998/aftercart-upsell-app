@@ -409,7 +409,12 @@ export default function CreateOffer() {
     }
 
     submit(formData, { method: "post" });
+
+    if (window?.shopify?.toast) {
+      window.shopify.toast.show("Offer created");
+    }
   };
+
 
   return (
     <Page
