@@ -115,6 +115,7 @@ export const loader = async ({ request }) => {
   });
 
   return json({ currentPlan, isTestBilling, activeOffers });
+};
 
 
 export const action = async ({ request }) => {
