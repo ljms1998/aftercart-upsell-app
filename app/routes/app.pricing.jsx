@@ -33,7 +33,7 @@ const isTestBilling =
   process.env.NODE_ENV !== "production";
 
 
-async function enforceFreeOfferLimit(shop) {
+async function enforceFreeOfferLimit(shop, keepOfferId = null) {
   const activeOffers = await prisma.offer.findMany({
     where: { shop, status: { in: ["ACTIVE", "active"] } },
     select: { id: true, triggerType: true },
@@ -42,7 +42,10 @@ async function enforceFreeOfferLimit(shop) {
   if (activeOffers.length <= 1) return 0;
 
   const keepOffer =
-    activeOffers.find((o) => o.triggerType === "ALL_ORDERS") || activeOffers[0];
+    (keepOfferId && activeOffers.find((o) => o.id === keepOfferId)) ||
+    activeOffers.find((o) => o.triggerType === "ALL_ORDERS") ||
+    activeOffers[0];
+
 
   const idsToPause = activeOffers
     .filter((o) => o.id !== keepOffer.id)
@@ -98,8 +101,21 @@ export const loader = async ({ request }) => {
     if (setting?.value) currentPlan = setting.value;
   }
 
-  return json({ currentPlan, isTestBilling });
-};
+  const activeOffers = await prisma.offer.findMany({
+    where: { shop, status: { in: ["ACTIVE", "active"] } },
+    select: {
+      id: true,
+      name: true,
+      productTitle: true,
+      triggerType: true,
+      discountValue: true,
+      discountType: true,
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  return json({ currentPlan, isTestBilling, activeOffers });
+
 
 export const action = async ({ request }) => {
   const { billing, session } = await authenticate.admin(request);
@@ -129,7 +145,8 @@ export const action = async ({ request }) => {
         create: { shop, key: "plan", value: "free" },
       });
 
-      pausedCount = await enforceFreeOfferLimit(shop);
+        const keepOfferId = String(formData.get("keepOfferId") || "") || null;
+      pausedCount = await enforceFreeOfferLimit(shop, keepOfferId);
       return json({ ok: true, plan: "free", pausedCount });
     } catch (error) {
       console.error("Error cancelling subscription:", error);
@@ -176,21 +193,46 @@ export const action = async ({ request }) => {
 };
 
 export default function PricingPage() {
-  const { currentPlan = "free", isTestBilling: isTest = false } =
-    useLoaderData() || {};
+    const {
+    currentPlan = "free",
+    isTestBilling: isTest = false,
+    activeOffers = [],
+  } = useLoaderData() || {};
   const actionData = useActionData();
   const submit = useSubmit();
   const navigation = useNavigation();
 
   const [pendingPlan, setPendingPlan] = useState(null);
+  const [downgradeOpen, setDowngradeOpen] = useState(false);
+  const [keepOfferId, setKeepOfferId] = useState(
+    () =>
+      activeOffers.find((o) => o.triggerType === "ALL_ORDERS")?.id ||
+      activeOffers[0]?.id ||
+      ""
+  );
   const isUpdating = navigation.state === "submitting";
 
-  const handleSelectPlan = (planKey) => {
+  const submitPlanChange = (planKey, selectedKeepId = "") => {
     setPendingPlan(planKey);
     const formData = new FormData();
     formData.append("plan", planKey);
+    if (selectedKeepId) formData.append("keepOfferId", selectedKeepId);
     submit(formData, { method: "post" });
   };
+
+  const handleSelectPlan = (planKey) => {
+    if (planKey === "free" && activeOffers.length > 1) {
+      setKeepOfferId(
+        activeOffers.find((o) => o.triggerType === "ALL_ORDERS")?.id ||
+          activeOffers[0]?.id ||
+          ""
+      );
+      setDowngradeOpen(true);
+      return;
+    }
+    submitPlanChange(planKey);
+  };
+
 
   const plans = [
     {
@@ -396,6 +438,40 @@ export default function PricingPage() {
           })}
         </InlineGrid>
       </BlockStack>
+            <Modal
+        open={downgradeOpen}
+        onClose={() => setDowngradeOpen(false)}
+        title="Choose 1 active offer to keep"
+        primaryAction={{
+          content: "Switch to Free",
+          loading: isUpdating && pendingPlan === "free",
+          onAction: () => {
+            setDowngradeOpen(false);
+            submitPlanChange("free", keepOfferId);
+          },
+        }}
+        secondaryActions={[
+          { content: "Cancel", onAction: () => setDowngradeOpen(false) },
+        ]}
+      >
+        <Modal.Section>
+          <BlockStack gap="300">
+            <Text as="p" variant="bodyMd">
+              The Free plan allows 1 active offer. Choose which one to keep active; the others will be paused automatically.
+            </Text>
+            <ChoiceList
+              title="Offer to keep active"
+              titleHidden
+              choices={activeOffers.map((offer) => ({
+                label: offer.productTitle || offer.name || "Untitled offer",
+                value: offer.id,
+              }))}
+              selected={[keepOfferId]}
+              onChange={(selected) => setKeepOfferId(selected[0] || "")}
+            />
+          </BlockStack>
+        </Modal.Section>
+      </Modal>
     </Page>
   );
 }
