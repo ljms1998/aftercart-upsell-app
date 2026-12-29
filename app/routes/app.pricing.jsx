@@ -26,7 +26,10 @@ import {
 } from "../shopify.server";
 import prisma from "../db.server";
 
-const isTestBilling = process.env.NODE_ENV !== "production";
+const isTestBilling =
+  process.env.BILLING_TEST_MODE === "true" ||
+  process.env.NODE_ENV !== "production";
+
 
 async function enforceFreeOfferLimit(shop) {
   const activeOffers = await prisma.offer.findMany({
